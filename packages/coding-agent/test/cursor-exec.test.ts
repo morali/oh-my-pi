@@ -18,9 +18,14 @@ import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream"
 import {
 	AgentClientMessageSchema,
 	AgentServerMessageSchema,
+	AskQuestionArgs_OptionSchema,
+	AskQuestionArgs_QuestionSchema,
+	AskQuestionArgsSchema,
+	AskQuestionInteractionQuerySchema,
 	DeleteArgsSchema,
 	type ExecServerMessage,
 	ExecServerMessageSchema,
+	InteractionQuerySchema,
 	McpArgsSchema,
 	ReadArgsSchema,
 	ShellArgsSchema,
@@ -40,6 +45,7 @@ import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { BUILTIN_TOOLS, GrepTool, ReadTool, type Tool, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { AskTool } from "@oh-my-pi/pi-coding-agent/tools/ask";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import type { TodoPhase } from "@oh-my-pi/pi-coding-agent/tools/details/todo";
 import type { TruncationMeta } from "@oh-my-pi/pi-coding-agent/tools/output-meta-format";
@@ -1395,5 +1401,141 @@ describe("CursorExecHandlers.write edit materialization worktree notice", () => 
 		expect(local.isError).toBe(false);
 		expect(local.details).toBeDefined();
 		expect(local.details).not.toHaveProperty("checkoutNotice");
+	});
+});
+
+describe("CursorExecHandlers.askQuestion", () => {
+	const makeAskTool = () =>
+		new AskTool(
+			testSession({
+				hasUI: true,
+				settings: Settings.isolated({ "ask.notify": "off", "speech.enabled": false }),
+				getPlanModeState: () => ({ enabled: true, planFilePath: "" }),
+			}),
+		) as unknown as AgentTool;
+
+	const q = (id: string, prompt: string, options: [string, string][], allowMultiple = false) =>
+		create(AskQuestionArgs_QuestionSchema, {
+			id,
+			prompt,
+			allowMultiple,
+			options: options.map(([oid, label]) => create(AskQuestionArgs_OptionSchema, { id: oid, label })),
+		});
+	const sampleAskQuery = () =>
+		create(AskQuestionInteractionQuerySchema, {
+			toolCallId: "cursor-ask-1",
+			args: create(AskQuestionArgsSchema, {
+				title: "Deploy <prod> & verify",
+				questions: [
+					q("db", "Which database?", [
+						["opt_sqlite", "SQLite (Recommended)"],
+						["opt_pg", "PostgreSQL"],
+					]),
+					q(
+						"checks",
+						"Checks to run?",
+						[
+							["lint", "Lint"],
+							["test", "Test"],
+						],
+						true,
+					),
+				],
+			}),
+		});
+
+	const askBridge = (
+		formDialog: (
+			html: string,
+			opts?: { signal?: AbortSignal },
+		) => Promise<{ data: Record<string, unknown> } | undefined>,
+		opts?: { abort?: () => void; emitEvent?: (event: AgentEvent) => void },
+	) =>
+		bridge({
+			tools: { ask: makeAskTool() },
+			emitEvent: opts?.emitEvent,
+			getToolContext: () =>
+				({ hasUI: true, ui: { formDialog }, abort: opts?.abort ?? (() => {}) }) as unknown as AgentToolContext,
+		});
+
+	it("renders AskQuestion via omp's ask form and replies with AskQuestionSuccess on the wire", async () => {
+		let receivedHtml = "";
+		const events: string[] = [];
+		const { dispatch, written, results } = dispatcher(
+			askBridge(
+				async html => (
+					(receivedHtml = html),
+					{ data: { db: "opt_sqlite", checks: ["lint", "Custom smoke check"] } }
+				),
+				{ emitEvent: event => events.push(event.type) },
+			),
+		);
+		await dispatch(
+			create(AgentServerMessageSchema, {
+				message: {
+					case: "interactionQuery",
+					value: create(InteractionQuerySchema, {
+						id: 77,
+						query: { case: "askQuestionInteractionQuery", value: sampleAskQuery() },
+					}),
+				},
+			}),
+		);
+		expect(receivedHtml).toContain("<h3>Deploy &lt;prod&gt; &amp; verify</h3>");
+		expect(receivedHtml).toContain('type="radio" name="db" value="opt_sqlite"');
+		expect(receivedHtml).toContain('type="checkbox" name="checks" value="lint"');
+		expect(events).toEqual(["tool_execution_start", "tool_execution_end"]);
+		expect(results.map(r => r.toolCallId)).toEqual(["cursor-ask-1"]);
+		const msg = fromBinary(AgentClientMessageSchema, written[0]!.subarray(5)).message;
+		const reply =
+			msg.case === "interactionResponse" && msg.value.result.case === "askQuestionInteractionResponse"
+				? msg.value.result.value.result?.result
+				: undefined;
+		expect(reply).toMatchObject({
+			case: "success",
+			value: {
+				answers: [
+					{ questionId: "db", selectedOptionIds: ["opt_sqlite"] },
+					{ questionId: "checks", selectedOptionIds: ["lint", "Custom smoke check"] },
+				],
+			},
+		});
+	});
+
+	it("rejects headless/subagent hosts without aborting, and handles turn abort and user cancel", async () => {
+		let aborted = false;
+		const noAbort = () => (aborted = true);
+		for (const h of [
+			bridge({
+				tools: { ask: makeAskTool() },
+				getToolContext: () => ({ hasUI: false, abort: noAbort }) as unknown as AgentToolContext,
+			}),
+			bridge({
+				tools: {},
+				getToolContext: () => ({ hasUI: true, ui: {}, abort: noAbort }) as unknown as AgentToolContext,
+			}),
+		]) {
+			expect((await h.askQuestion(sampleAskQuery())).status).toBe("rejected");
+		}
+		expect(aborted).toBe(false);
+
+		let dialogAborted = false;
+		const controller = new AbortController();
+		const pending = askBridge(async (_html, opts) => {
+			const { promise } = Promise.withResolvers<undefined>();
+			opts?.signal?.addEventListener("abort", () => (dialogAborted = true), { once: true });
+			return await promise;
+		}).askQuestion(sampleAskQuery(), controller.signal);
+		await Promise.resolve();
+		controller.abort();
+		expect((await pending).status).toBe("rejected");
+		expect(dialogAborted).toBe(true);
+
+		let cancelAborted = false;
+		expect(
+			(await askBridge(async () => undefined, { abort: () => (cancelAborted = true) }).askQuestion(sampleAskQuery()))
+				.status,
+		).toBe("rejected");
+		expect(cancelAborted).toBe(true);
 	});
 });

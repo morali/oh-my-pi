@@ -42,6 +42,7 @@ import type {
 	Api,
 	AssistantMessage,
 	Context,
+	CursorAskQuestionResult,
 	CursorExecFrameContext,
 	CursorExecHandlerResult,
 	CursorExecHandlers,
@@ -791,6 +792,7 @@ function streamCursorWithWireMode(
 		let h2Client: http2.ClientHttp2Session | null = null;
 		let runTransport: CursorRunTransport | null = null;
 		let heartbeatTimer: NodeJS.Timeout | null = null;
+		const transportClosed = new AbortController();
 		let debugResponseLogPromise: Promise<RequestDebugResponseLog | undefined> | undefined;
 		const h2Completion = Promise.withResolvers<void>();
 		let h2Settled = false;
@@ -916,6 +918,8 @@ function streamCursorWithWireMode(
 		const stopTransport = (): void => {
 			clearInterval(heartbeatTimer ?? undefined);
 			heartbeatTimer = null;
+			transportClosed.abort();
+			openBlockState?.execOrder?.close();
 			runTransport?.close();
 			h2Client?.close();
 		};
@@ -1138,6 +1142,12 @@ function streamCursorWithWireMode(
 						handOffWhenListed();
 					}
 				}
+				const querySignal =
+					serverMessage.message.case === "interactionQuery"
+						? options?.signal
+							? AbortSignal.any([options.signal, transportClosed.signal])
+							: transportClosed.signal
+						: undefined;
 				const dispatch = handleServerMessage(
 					serverMessage,
 					output,
@@ -1152,6 +1162,7 @@ function streamCursorWithWireMode(
 					requestContextRules,
 					onConversationCheckpoint,
 					options?.externalToolExecutor,
+					querySignal,
 				).catch(error => {
 					log("error", "handleServerMessage", { error: String(error) });
 				});
@@ -1261,6 +1272,8 @@ function streamCursorWithWireMode(
 			};
 
 			const abortTransport = () => {
+				transportClosed.abort();
+				openBlockState?.execOrder?.close();
 				runTransport?.close();
 				void closeDebugLog().finally(() => settleH2(new AIError.AbortError()));
 			};
@@ -1390,6 +1403,7 @@ function streamCursorWithWireMode(
 				clearTimeout(relay.quietTimer);
 			}
 			await h2Completion.promise;
+			transportClosed.abort();
 			state.execOrder?.close();
 			if (conversationId && baseConversationId && conversationId !== baseConversationId) {
 				successfulRotatedConversationIds.add(conversationId);
@@ -1797,6 +1811,7 @@ export async function handleServerMessage(
 	requestContextRules: proto.CursorRule[] = [],
 	onConversationCheckpoint?: (checkpoint: proto.ConversationStateStructure) => void,
 	externalToolExecutor = false,
+	signal?: AbortSignal,
 ): Promise<void> {
 	const msgCase = msg.message.case;
 
@@ -1823,8 +1838,27 @@ export async function handleServerMessage(
 			}),
 		);
 	} else if (msgCase === "interactionQuery") {
-		// Cursor asks the client to approve native web search / Exa fetch / etc. before it will continue the turn.
-		handleInteractionQuery(msg.message.value, runTransport);
+		const query = msg.message.value;
+		if (query.query.case !== "askQuestionInteractionQuery" || !execHandlers?.askQuestion) {
+			await handleInteractionQuery(query, runTransport);
+		} else {
+			const callId = query.query.value.toolCallId || `interaction:${query.id}`;
+			const onAskResult = async ({ toolResult, html }: CursorAskQuestionResult) => {
+				if (!toolResult) return;
+				synthesizeCursorExecToolCall(output, stream, state, toolResult.toolCallId, "ask", html ? { html } : {});
+				await applyToolResultHandler(toolResult, onToolResult);
+			};
+			await stream.trackLocalWork(
+				(async () => {
+					if (state.execOrder && !(await state.execOrder.enter(callId, true))) return;
+					try {
+						await handleInteractionQuery(query, runTransport, { execHandlers, signal, onAskResult });
+					} finally {
+						state.execOrder?.leave(callId);
+					}
+				})(),
+			);
+		}
 	} else if (msgCase === "conversationCheckpointUpdate") {
 		handleConversationCheckpointUpdate(msg.message.value, output, onConversationCheckpoint);
 	}

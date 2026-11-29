@@ -1,8 +1,12 @@
 import {
 	AgentClientMessageSchema,
+	AskQuestionErrorSchema,
 	AskQuestionInteractionResponseSchema,
 	AskQuestionRejectedSchema,
+	type AskQuestionResult,
 	AskQuestionResultSchema,
+	AskQuestionSuccess_AnswerSchema,
+	AskQuestionSuccessSchema,
 	CreatePlanErrorSchema,
 	CreatePlanRequestResponseSchema,
 	CreatePlanResultSchema,
@@ -22,6 +26,7 @@ import {
 } from "@oh-my-pi/pi-catalog/discovery/cursor-proto";
 import { create, toBinary } from "@oh-my-pi/pi-catalog/discovery/protobuf";
 import { $env, logger } from "@oh-my-pi/pi-utils";
+import type { CursorAskQuestionResult, CursorExecHandlers } from "../../types";
 import { frameConnectMessage } from "../connect-frame";
 
 const NOT_IMPLEMENTED_SUFFIX = "not implemented by this client";
@@ -31,6 +36,27 @@ type ProtoUnknownBag = { $unknown?: ProtoUnknownField[] };
 
 interface CursorInteractionWriter {
 	write(frame: Uint8Array): void;
+}
+
+export interface HandleInteractionQueryOptions {
+	execHandlers?: CursorExecHandlers;
+	signal?: AbortSignal;
+	onAskResult?: (result: CursorAskQuestionResult) => Promise<void> | void;
+}
+
+function buildAskQuestionProtoResult(outcome: CursorAskQuestionResult): AskQuestionResult {
+	const result: AskQuestionResult["result"] =
+		outcome.status === "success"
+			? {
+					case: "success",
+					value: create(AskQuestionSuccessSchema, {
+						answers: outcome.answers.map(answer => create(AskQuestionSuccess_AnswerSchema, answer)),
+					}),
+				}
+			: outcome.status === "rejected"
+				? { case: "rejected", value: create(AskQuestionRejectedSchema, { reason: outcome.reason }) }
+				: { case: "error", value: create(AskQuestionErrorSchema, { errorMessage: outcome.errorMessage }) };
+	return create(AskQuestionResultSchema, { result });
 }
 
 type InteractionQueryCase = NonNullable<InteractionQuery["query"]["case"]>;
@@ -104,7 +130,11 @@ function sendUnknownApprovedInteractionResponse(
  * Unsupported interactive queries are rejected so the server is not stranded.
  * VM setup is left unanswered rather than reporting a fake success.
  */
-export function handleInteractionQuery(query: InteractionQuery, h2Request: CursorInteractionWriter): void {
+export async function handleInteractionQuery(
+	query: InteractionQuery,
+	h2Request: CursorInteractionWriter,
+	options?: HandleInteractionQueryOptions,
+): Promise<void> {
 	const queryCase = query.query.case;
 	log("interactionQuery", queryCase, query.query.value);
 	if (!queryCase) {
@@ -153,21 +183,30 @@ export function handleInteractionQuery(query: InteractionQuery, h2Request: Curso
 				}),
 			});
 			return;
-		case "askQuestionInteractionQuery":
+		case "askQuestionInteractionQuery": {
+			const askHandler = options?.execHandlers?.askQuestion;
+			const signal = options?.signal;
+			if (signal?.aborted) return;
+			let outcome: CursorAskQuestionResult;
+			if (!askHandler) {
+				outcome = { status: "rejected", reason: `Interactive questions are ${NOT_IMPLEMENTED_SUFFIX}` };
+			} else {
+				try {
+					outcome = await askHandler.call(options.execHandlers, query.query.value, signal);
+				} catch (error) {
+					if (signal?.aborted) return;
+					outcome = { status: "error", errorMessage: error instanceof Error ? error.message : String(error) };
+				}
+				if (signal?.aborted) return;
+				await options?.onAskResult?.(outcome);
+				if (signal?.aborted) return;
+			}
 			sendInteractionResponse(h2Request, query.id, {
 				case: "askQuestionInteractionResponse",
-				value: create(AskQuestionInteractionResponseSchema, {
-					result: create(AskQuestionResultSchema, {
-						result: {
-							case: "rejected",
-							value: create(AskQuestionRejectedSchema, {
-								reason: `Interactive questions are ${NOT_IMPLEMENTED_SUFFIX}`,
-							}),
-						},
-					}),
-				}),
+				value: create(AskQuestionInteractionResponseSchema, { result: buildAskQuestionProtoResult(outcome) }),
 			});
 			return;
+		}
 		case "switchModeRequestQuery":
 			sendInteractionResponse(h2Request, query.id, {
 				case: "switchModeRequestResponse",

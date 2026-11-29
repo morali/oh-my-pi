@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { type BlockState, handleServerMessage } from "@oh-my-pi/pi-ai/providers/cursor";
+import type { CursorExecHandlers } from "@oh-my-pi/pi-ai/types";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import {
 	type AgentClientMessage,
@@ -41,7 +42,10 @@ function decodeConnectFrame(frame: Buffer): AgentClientMessage {
 	return fromBinary(AgentClientMessageSchema, frame.subarray(5));
 }
 
-async function dispatchQuery(query: InteractionQuery): Promise<Buffer[]> {
+async function dispatchQuery(
+	query: InteractionQuery,
+	opts?: { execHandlers?: CursorExecHandlers; stream?: AssistantMessageEventStream; signal?: AbortSignal },
+): Promise<Buffer[]> {
 	const frames: Buffer[] = [];
 	const h2Request = {
 		write(chunk: Buffer) {
@@ -49,20 +53,21 @@ async function dispatchQuery(query: InteractionQuery): Promise<Buffer[]> {
 			return true;
 		},
 	} as unknown as Parameters<typeof handleServerMessage>[5];
-	const serverMsg = create(AgentServerMessageSchema, {
-		message: { case: "interactionQuery", value: query },
-	});
 	await handleServerMessage(
-		serverMsg,
+		create(AgentServerMessageSchema, { message: { case: "interactionQuery", value: query } }),
 		assistantMessage([], { api: "cursor-agent", provider: "cursor", model: "cursor-composer-2.5", timestamp: 1 }),
-		new AssistantMessageEventStream(),
+		opts?.stream ?? new AssistantMessageEventStream(),
 		emptyBlockState(),
 		new Map(),
 		h2Request,
-		undefined,
+		opts?.execHandlers,
 		undefined,
 		{ sawTokenDelta: false },
 		[],
+		[],
+		undefined,
+		false,
+		opts?.signal,
 	);
 	return frames;
 }
@@ -129,5 +134,62 @@ describe("cursor interaction query handshake", () => {
 		["an empty query", { case: undefined }],
 	])("does not invent a response for %s", async (_name, query) => {
 		expect(await dispatchQuery(create(InteractionQuerySchema, { id: 19, query }))).toEqual([]);
+	});
+
+	it("tracks local work while askQuestion runs, maps thrown errors, and skips late replies on abort", async () => {
+		const gate = Promise.withResolvers<void>();
+		const stream = new AssistantMessageEventStream();
+		const query = create(InteractionQuerySchema, {
+			id: 42,
+			query: { case: "askQuestionInteractionQuery", value: create(AskQuestionInteractionQuerySchema) },
+		});
+		const askReply = (frame: Buffer) => {
+			const msg = decodeConnectFrame(frame).message;
+			return msg.case === "interactionResponse" && msg.value.result.case === "askQuestionInteractionResponse"
+				? msg.value.result.value.result?.result
+				: undefined;
+		};
+
+		const pending = dispatchQuery(query, {
+			stream,
+			execHandlers: {
+				askQuestion: async () => {
+					await gate.promise;
+					return { status: "success", answers: [{ questionId: "db", selectedOptionIds: ["sqlite"] }] };
+				},
+			},
+		});
+		await Promise.resolve();
+		expect(stream.hasPendingLocalWork).toBe(true);
+		gate.resolve();
+		const frames = await pending;
+		expect(stream.hasPendingLocalWork).toBe(false);
+		expect(askReply(frames[0]!)).toMatchObject({
+			case: "success",
+			value: { answers: [{ questionId: "db", selectedOptionIds: ["sqlite"] }] },
+		});
+
+		const errFrames = await dispatchQuery(query, {
+			execHandlers: { askQuestion: async () => Promise.reject(new Error("boom")) },
+		});
+		expect(askReply(errFrames[0]!)).toMatchObject({ case: "error", value: { errorMessage: "boom" } });
+
+		const controller = new AbortController();
+		let sawAbort = false;
+		const aborted = dispatchQuery(query, {
+			signal: controller.signal,
+			execHandlers: {
+				askQuestion: async (_q, signal) => {
+					const { promise, resolve } = Promise.withResolvers<void>();
+					signal?.addEventListener("abort", () => ((sawAbort = true), resolve()), { once: true });
+					await promise;
+					return { status: "rejected", reason: "aborted" };
+				},
+			},
+		});
+		await Promise.resolve();
+		controller.abort();
+		expect(await aborted).toEqual([]);
+		expect(sawAbort).toBe(true);
 	});
 });

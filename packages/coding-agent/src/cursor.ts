@@ -14,6 +14,7 @@ import {
 	validateAgentToolArguments,
 } from "@oh-my-pi/pi-agent-core";
 import type {
+	CursorAskQuestionResult,
 	CursorExecFrameContext,
 	CursorMcpCall,
 	CursorMcpResource,
@@ -36,7 +37,7 @@ import {
 	shellDeadlineSeconds,
 } from "@oh-my-pi/pi-ai/providers/cursor-pi-args";
 import { editDiffString } from "@oh-my-pi/pi-natives";
-import { isEnoent, sanitizeText } from "@oh-my-pi/pi-utils";
+import { isEnoent, isRecord, sanitizeText } from "@oh-my-pi/pi-utils";
 import { cursorMcpPrefersReplaceEdit, normalizeCursorReplaceArgs } from "./cursor-replace-args";
 import { createCheckoutNotice } from "./edit/checkout-notice";
 import { normalizeToLF, stripBom } from "./edit/normalize";
@@ -307,6 +308,7 @@ async function executeTool(
 	toolCallId: string,
 	args: Record<string, unknown>,
 	overrideTool?: CursorBridgeTool,
+	signal?: AbortSignal,
 ): Promise<ToolResultMessage> {
 	const tool = overrideTool ?? options.getExecutableTool?.(toolName) ?? options.tools.get(toolName);
 	if (!tool) {
@@ -346,7 +348,7 @@ async function executeTool(
 			name: toolName,
 			arguments: toolArgs,
 		});
-		result = await tool.execute(toolCallId, validatedArgs, undefined, onUpdate, bridgeContext.context);
+		result = await tool.execute(toolCallId, validatedArgs, signal, onUpdate, bridgeContext.context);
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
 		result = buildToolErrorResult(message);
@@ -649,6 +651,56 @@ function buildTodoSyncResult(
 		isError: error !== null,
 		timestamp: Date.now(),
 	};
+}
+
+type CursorAskArgs = NonNullable<Parameters<NonNullable<ICursorExecHandlers["askQuestion"]>>[0]["args"]>;
+
+function buildAskQuestionHtml(args: CursorAskArgs): {
+	html: string;
+	fields: Array<{ questionId: string; name: string }>;
+} {
+	const parts: string[] = [];
+	if (args.title.trim()) parts.push(`<h3>${Bun.escapeHTML(args.title.trim())}</h3>`);
+	const used = new Set<string>();
+	const fields: Array<{ questionId: string; name: string }> = [];
+	for (const [index, q] of args.questions.entries()) {
+		let name = q.id.trim() || `q${index + 1}`;
+		while (used.has(name)) name = `${name}_${index + 1}`;
+		used.add(name);
+		fields.push({ questionId: q.id, name });
+		const escName = Bun.escapeHTML(name);
+		const kind = q.allowMultiple ? "checkbox" : "radio";
+		const controls =
+			q.options.length > 0
+				? q.options
+						.map((opt, i) => {
+							const value = opt.id || opt.label || String(i);
+							return `<label><input type="${kind}" name="${escName}" value="${Bun.escapeHTML(value)}"> ${Bun.escapeHTML(opt.label || value)}</label>`;
+						})
+						.join("")
+				: `<textarea name="${escName}"></textarea>`;
+		parts.push(
+			`<fieldset><legend>${Bun.escapeHTML(q.prompt.trim() || q.id.trim() || name)}</legend>${controls}</fieldset>`,
+		);
+	}
+	return { html: `<form>${parts.join("")}</form>`, fields };
+}
+
+function parseAskFormData(text: string): Record<string, unknown> | undefined {
+	const start = text.indexOf("{");
+	if (start === -1) return undefined;
+	const notesIndex = text.indexOf("\nOption notes:\n", start);
+	try {
+		const parsed: unknown = JSON.parse(notesIndex === -1 ? text.slice(start) : text.slice(start, notesIndex));
+		return isRecord(parsed) ? parsed : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+function toSelectedOptionIds(value: unknown): string[] {
+	if (Array.isArray(value)) return value.filter((v): v is string => typeof v === "string" && v.trim().length > 0);
+	return typeof value === "string" && value.trim().length > 0 ? [value] : [];
 }
 
 export class CursorExecHandlers implements ICursorExecHandlers {
@@ -1249,5 +1301,39 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 			approvalRestrictions(context?.settings, this.options.getCwd?.() ?? this.options.cwd),
 		);
 		return approval.policy === "allow";
+	}
+
+	async askQuestion(
+		query: Parameters<NonNullable<ICursorExecHandlers["askQuestion"]>>[0],
+		signal?: AbortSignal,
+	): Promise<CursorAskQuestionResult> {
+		if (signal?.aborted) return { status: "rejected", reason: "Ask cancelled" };
+		const tool = this.options.getExecutableTool?.("ask") ?? this.options.tools.get("ask");
+		const context = this.options.getToolContext?.();
+		if (!tool || !context?.hasUI || !context.ui) {
+			return { status: "rejected", reason: "Interactive questions require an interactive UI" };
+		}
+		if (!query.args || query.args.questions.length === 0) {
+			return { status: "error", errorMessage: "AskQuestion contained no questions" };
+		}
+		const { html, fields } = buildAskQuestionHtml(query.args);
+		const id = decodeToolCallId(query.toolCallId);
+		const toolResult = await executeTool(this.options, "ask", id, { html }, tool, signal);
+		const text = toolResult.content.flatMap(p => (p.type === "text" ? [p.text] : [])).join("\n");
+		if (toolResult.isError) return { status: "rejected", reason: text.trim() || "Ask cancelled", toolResult, html };
+		const timedOut = isRecord(toolResult.details) && toolResult.details.timedOut === true;
+		const data = parseAskFormData(text);
+		const answers = data
+			? fields.map(({ questionId, name }) => ({
+					questionId,
+					selectedOptionIds: toSelectedOptionIds(Object.hasOwn(data, name) ? data[name] : undefined),
+				}))
+			: undefined;
+		if (!answers || (timedOut && answers.every(a => a.selectedOptionIds.length === 0))) {
+			return timedOut
+				? { status: "rejected", reason: "Ask timed out before the user answered", toolResult, html }
+				: { status: "error", errorMessage: "Failed to parse ask tool result", toolResult, html };
+		}
+		return { status: "success", answers, toolResult, html };
 	}
 }

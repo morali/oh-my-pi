@@ -4,6 +4,7 @@ export * from "@oh-my-pi/pi-catalog/types";
 import type { Type } from "@oh-my-pi/omptype";
 import type { AnthropicSlowModeHooks } from "./providers/anthropic-slow-mode";
 import type {
+	AskQuestionInteractionQuery,
 	DeleteArgs,
 	DeleteResult,
 	DiagnosticsArgs,
@@ -1698,6 +1699,13 @@ export interface CursorExecFrameContext {
 	editMaterialization?: boolean;
 }
 
+/** Outcome of answering a Cursor `AskQuestion` interaction query through the host UI. */
+export type CursorAskQuestionResult = (
+	| { status: "success"; answers: Array<{ questionId: string; selectedOptionIds: string[] }> }
+	| { status: "rejected"; reason: string }
+	| { status: "error"; errorMessage: string }
+) & { toolResult?: ToolResultMessage; html?: string };
+
 export interface CursorExecHandlers {
 	read?: (args: ReadArgs, frame?: CursorExecFrameContext) => Promise<CursorExecHandlerResult<ReadResult>>;
 	ls?: (args: LsArgs) => Promise<CursorExecHandlerResult<LsResult>>;
@@ -1768,6 +1776,8 @@ export interface CursorExecHandlers {
 	}) => Promise<CursorMcpResourceContent | null>;
 	/** Mirror Cursor's server-owned todo list into local session state. */
 	todoSync?: CursorTodoSyncHandler;
+	/** Answer a Cursor `AskQuestion` interaction query through the host's `ask` tool. */
+	askQuestion?: (query: AskQuestionInteractionQuery, signal?: AbortSignal) => Promise<CursorAskQuestionResult>;
 	/**
 	 * Settle a native StrReplace or Write the server completed without a
 	 * materializing write (a failed match, a refusal). Its read surfaced no
